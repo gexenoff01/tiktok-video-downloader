@@ -30,10 +30,11 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 private val Pink = Color(0xFFE83E70)
 private val Ink = Color(0xFF17171B)
-private const val COBALT_API = "https://api.cobalt.tools/"
+private const val TIKWM_API = "https://www.tikwm.com/api/"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,11 +70,12 @@ private fun DownloaderScreen() {
                     history = (listOf(item) + history).distinct().take(30)
                     saveHistory(context, history)
                     completed++
+                    message = "Ссылка обработана: $completed из ${urls.size}"
                 } catch (e: Exception) {
                     message = "Не удалось загрузить: ${e.message ?: "ошибка сервиса"}"
                 }
             }
-            if (completed > 0) message = "Загрузка добавлена: $completed"
+            if (completed > 0) message = "Загрузка добавлена: $completed. Файл появится в папке Downloads."
             busy = false
         }
     }
@@ -164,31 +166,51 @@ private fun DownloaderScreen() {
     }
 }
 
+/*
+ * TikWM expects a form-encoded POST, not the JSON body used by the old
+ * cobalt integration. Short vt.tiktok.com links are accepted by the resolver.
+ */
 private fun resolveTikTok(url: String, audio: Boolean, quality: String): String {
-    val connection = (URL(COBALT_API).openConnection() as HttpURLConnection).apply {
+    val hd = if (quality == "480") "0" else "1"
+    val form = "url=${URLEncoder.encode(url, "UTF-8")}&hd=$hd&web=1&count=12&cursor=0"
+    val connection = (URL(TIKWM_API).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         connectTimeout = 20000
         readTimeout = 45000
         doOutput = true
-        setRequestProperty("Content-Type", "application/json")
-        setRequestProperty("Accept", "application/json")
+        setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        setRequestProperty("Accept", "application/json, text/plain, */*")
+        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
+        setRequestProperty("Referer", "https://www.tikwm.com/")
     }
     try {
-        val body = JSONObject().put("url", url)
-            .put("videoQuality", quality)
-            .put("downloadMode", if (audio) "audio" else "auto")
-            .put("audioFormat", "mp3")
-        connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        connection.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
         val code = connection.responseCode
         val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val response = stream.bufferedReader().use { it.readText() }
-        val json = JSONObject(response)
-        if (code !in 200..299) throw IllegalStateException(json.optString("text", "HTTP $code"))
-        if (json.optString("status") == "error") throw IllegalStateException(json.optJSONObject("error")?.optString("code") ?: "Сервис отклонил ссылку")
-        val direct = json.optString("url")
-        if (direct.isBlank()) throw IllegalStateException("Сервис не вернул файл")
-        return direct
-    } finally { connection.disconnect() }
+        val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        if (code !in 200..299) throw IllegalStateException("TikWM HTTP $code")
+        val json = try { JSONObject(response) } catch (_: Exception) {
+            throw IllegalStateException("Сервис вернул непонятный ответ")
+        }
+        if (json.optInt("code", -1) != 0) {
+            val reason = json.optString("msg").ifBlank { "сервис не смог обработать эту ссылку" }
+            throw IllegalStateException(reason)
+        }
+        val data = json.optJSONObject("data") ?: throw IllegalStateException("В ответе нет данных видео")
+        val direct = if (audio) {
+            data.optString("music")
+        } else {
+            val hdUrl = data.optString("hdplay")
+            val normalUrl = data.optString("play")
+            if (quality == "480") normalUrl.ifBlank { hdUrl } else hdUrl.ifBlank { normalUrl }
+        }
+        if (direct.isBlank() || direct == "null") {
+            throw IllegalStateException(if (audio) "Не удалось получить аудиодорожку" else "Ссылка на видео не найдена")
+        }
+        return if (direct.startsWith("/")) "https://www.tikwm.com$direct" else direct
+    } finally {
+        connection.disconnect()
+    }
 }
 
 private fun enqueueDownload(context: Context, url: String, audio: Boolean) {
@@ -200,6 +222,8 @@ private fun enqueueDownload(context: Context, url: String, audio: Boolean) {
         .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
         .setAllowedOverMetered(true)
         .setAllowedOverRoaming(false)
+        .addRequestHeader("Referer", "https://www.tikwm.com/")
+        .addRequestHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
     val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     manager.enqueue(request)
 }
